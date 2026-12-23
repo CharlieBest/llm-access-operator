@@ -1,0 +1,20 @@
+# Written by the platform team. Prices are examples: check your provider's.
+apiVersion: ai.nousia.uk/v1alpha1
+kind: Model
+metadata: { name: small }
+spec:
+  baseURL: https://api.openai.com/v1
+  upstreamModel: your-small-model
+  apiKeySecret: { name: openai }        # kubectl -n llm-system create secret generic openai --from-literal=api-key=...
+  pricing: { inputPerMTok: "0.25", outputPerMTok: "2" }
+---
+apiVersion: ai.nousia.uk/v1alpha1
+kind: Model
+metadata: { name: large }
+spec:
+  baseURL: https://api.openai.com/v1
+  upstreamModel: your-large-model
+  apiKeySecret: { name: openai }
+  pricing: { inputPerMTok: "3", outputPerMTok: "15" }
+  allowedNamespaces:
+    matchLabels: { llm-tier: premium }   # only namespaces the platform team has labelled

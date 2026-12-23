@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Namespace
+metadata: { name: bookings }
+---
+apiVersion: ai.nousia.uk/v1alpha1
+kind: ModelAccess
+metadata: { name: assistant, namespace: bookings }
+spec:
+  models: [small]
+  monthlyBudgetUSD: "50"
+  requestsPerMinute: 120
+  rotateEvery: 720h
+---
+# The application needs no changes: OpenAI SDKs read both variables by themselves.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: assistant, namespace: bookings }
+spec:
+  selector: { matchLabels: { app: assistant } }
+  template:
+    metadata: { labels: { app: assistant } }
+    spec:
+      containers:
+        - name: app
+          image: registry.example.com/assistant:1.0.0
+          envFrom: [{ secretRef: { name: assistant-llm-key } }]

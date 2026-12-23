@@ -1,0 +1,130 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: llm-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: llm-access-operator, namespace: llm-system }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: llm-access-operator }
+rules:
+  - apiGroups: [ai.nousia.uk]
+    resources: [models, modelaccesses]
+    verbs: [get, list, watch]
+  - apiGroups: [ai.nousia.uk]
+    resources: [models/status, modelaccesses/status]
+    verbs: [update]
+  - apiGroups: [ai.nousia.uk]
+    resources: [modelaccesses/finalizers]   # needed to own a Secret on clusters that check it
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [secrets]                    # keys are written into each team's namespace
+    verbs: [get, list, watch, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: llm-access-operator }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: llm-access-operator }
+subjects: [{ kind: ServiceAccount, name: llm-access-operator, namespace: llm-system }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: llm-access-operator-leader, namespace: llm-system }
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: llm-access-operator-leader, namespace: llm-system }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: llm-access-operator-leader }
+subjects: [{ kind: ServiceAccount, name: llm-access-operator, namespace: llm-system }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: llm-access-operator, namespace: llm-system }
+spec:
+  replicas: 2                               # one active, one ready to take over
+  selector: { matchLabels: { app: llm-access-operator } }
+  template:
+    metadata: { labels: { app: llm-access-operator } }
+    spec:
+      serviceAccountName: llm-access-operator
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: operator
+          image: ghcr.io/charliebest/llm-access-operator:v0.1.0
+          command: [/operator]
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8081 } }
+          resources: { requests: { cpu: 20m, memory: 64Mi }, limits: { memory: 256Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: llm-gateway, namespace: llm-system }
+spec:
+  replicas: 1                               # budgets are counted in memory, see the README
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: llm-gateway } }
+  template:
+    metadata: { labels: { app: llm-gateway } }
+    spec:
+      automountServiceAccountToken: false   # the gateway never talks to the Kubernetes API
+      terminationGracePeriodSeconds: 90     # finish requests, then let the operator read the final spend
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: gateway
+          image: ghcr.io/charliebest/llm-access-operator:v0.1.0
+          command: [/gateway]
+          ports: [{ name: api, containerPort: 8080 }, { name: admin, containerPort: 9090 }]
+          readinessProbe: { httpGet: { path: /healthz, port: api } }
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 512Mi } }
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: config, mountPath: /etc/llm-gateway, readOnly: true }]
+      volumes:
+        - name: config
+          secret: { secretName: llm-gateway-config }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: llm-gateway, namespace: llm-system }
+spec:
+  selector: { app: llm-gateway }
+  ports: [{ name: api, port: 8080, targetPort: api }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: llm-gateway-admin, namespace: llm-system }
+spec:
+  selector: { app: llm-gateway }
+  publishNotReadyAddresses: true            # still readable while shutting down
+  ports: [{ name: admin, port: 9090, targetPort: admin }]
+---
+# Everyone may use the API. Only the operator and Prometheus may read spend.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: llm-gateway, namespace: llm-system }
+spec:
+  podSelector: { matchLabels: { app: llm-gateway } }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: api }]
+    - ports: [{ port: admin }]
+      from:
+        - podSelector: { matchLabels: { app: llm-access-operator } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } }
